@@ -27,10 +27,32 @@ import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
-from .engine import AUX_LIMIT, BLOCK, EngineError, ForcedStop, Migrator, _check_id
+from .engine import (AUX_LIMIT, BLOCK, EngineError, ForcedStop, Migrator,
+                     _check_id)
 
 MAX_UPLOAD = 4 * 1024 * 1024 * 1024
+DOWNLOAD_CHUNK_BLOCKS = 16          # 64 KiB per lock acquisition / network chunk
+
+
+class _DownloadResponse(StreamingResponse):
+    """StreamingResponse that always runs *cleanup*, including on cancel.
+
+    Starlette cancels the body task when the client disconnects; doing the
+    unregister in ``__call__``'s ``finally`` guarantees the download's
+    snapshot handle is released deterministically rather than at GC time.
+    """
+
+    def __init__(self, *args, cleanup, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._cleanup()
 
 
 def _default_root() -> str:
@@ -174,18 +196,22 @@ def create_app(data_root: str | None = None) -> FastAPI:
 
     @app.get("/api/images/{image_id}/download")
     async def download(image_id: str):
-        plan = mig.plan(image_id)
-        stream = mig.stream(image_id)
+        # open_download() validates readiness (409 if the migration is not
+        # complete) and pins this download's start-time snapshot.  It runs off
+        # the event loop because it may recover/zero/fsync.
+        download = await run_in_threadpool(mig.open_download, image_id)
 
         def body():
-            try:
-                yield from stream
-            finally:
-                stream.close()
+            while True:
+                chunk = mig.download_chunk(download, DOWNLOAD_CHUNK_BLOCKS)
+                if not chunk:
+                    break
+                yield b"".join(chunk)
 
-        return StreamingResponse(
+        return _DownloadResponse(
             body(), media_type="application/octet-stream",
-            headers={"Content-Length": str(plan.blocks * BLOCK),
+            cleanup=lambda: mig.close_download(download),
+            headers={"Content-Length": str(download.blocks * BLOCK),
                      "Content-Disposition": f'attachment; filename="{image_id}.img"'})
 
     @app.delete("/api/images/{image_id}")

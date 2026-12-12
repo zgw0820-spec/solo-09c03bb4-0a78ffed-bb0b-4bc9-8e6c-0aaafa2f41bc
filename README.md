@@ -47,11 +47,26 @@ RECORDER_DATA=./data uvicorn app.main:app --host 0.0.0.0 --port 8000
 | POST | `/api/images/{id}/migrate/pause` / `resume` | 暂停 / 继续 |
 | GET  | `/api/images/{id}/blocks/{b}` | 按原块号读 4 KiB |
 | PUT  | `/api/images/{id}/blocks/{b}?fault_bytes=&hard_stop=` | 按原块号原子改写 |
-| GET  | `/api/images/{id}/download` | 下载迁移后的等长镜像 |
+| GET  | `/api/images/{id}/download` | 下载迁移后的等长镜像（可并发，见下） |
 | DELETE | `/api/images/{id}` | 删除镜像 |
 
 `hard_stop=true` 时进程在写完半块后立即 `_exit(75)`，用于真实模拟断电（返回连接
 中断）；默认 `false` 时返回 `503 {stopped:true}` 但保留磁盘上的半写状态。
+
+### 并发下载与在线改写
+
+下载是**快照式、分段加锁**的：`GET .../download` 登记一份该下载的起始视图后，每次
+只在持有镜像锁的极短时间内读取一块（默认 16 块）就释放，绝不跨网络写持有锁。因此：
+
+- 下载端暂停/变慢/取消时，按原块号读块、整块改写并立即读回新值都不受影响；
+- 多份下载可同时进行；每份镜像长度相同（`blocks*4096`），内容等于**各自开始下载时**
+  已确认的状态——即使期间同一块被反复改写；
+- 取消一份下载只丢弃它自己的快照，其余下载与读写照常；
+- 快照只保存在内存，且**每份下载最多为“开始后又被改写的不同块”各留一块**，
+  与镜像大小无关；并发下载数、被改写块数固定时，额外内存不随镜像增长。
+  辅助文件仍只有 `plan.json` + `aux/*`，峰值 < 6 KiB。
+
+`GET /api/images/{id}` 额外返回 `downloads`（进行中的下载数）。
 
 ## 设计要点
 
@@ -78,6 +93,16 @@ RECORDER_DATA=./data uvicorn app.main:app --host 0.0.0.0 --port 8000
 `aux/journal`（64 B）、`aux/wip`（4 KiB），峰值约 4.4 KiB，远低于 64 KiB。导入不做
 镜像副本，下载为流式，不会临时落盘整份镜像。
 
+**并发下载快照**：迁移完成后槽位不再移动，导出块 `i` 即槽 `i`。下载登记时记录起始
+位置 `pos`；此后每次整块改写前，把该槽的**旧块**放进每个尚未导出该槽的下载的
+`saved` 表（`_save_for_downloads`，在镜像锁内完成）。下载读块时先查 `saved` 再读盘，
+于是每份下载都得到自己开始时的视图。已导出的槽不再保存，故每份下载至多在内存中保留
+“开始后又被改写的不同块数 × 4 KiB”，与镜像总大小无关。修复前的导出在每次 `yield`
+之间都持有镜像锁，客户端暂停接收即把锁挂住，导致读/写全部卡死。
+
+**取消**：`_DownloadResponse` 在 `__call__` 的 `finally` 中注销下载（正常结束、异常、
+客户端断开都会触发），确定性释放快照，不影响其他下载或读写。
+
 ## 测试
 
 ```bash
@@ -88,3 +113,7 @@ python3 -m pytest tests -q
   暂停、下载、HTTP 全流程、辅助空间上限。
 - `tests/test_crash_process.py`：真实子进程 `SIGKILL`（迁移中 / 改写中 / 反复杀），
   重启后验证整块一致与最终镜像逐字节正确。
+- `tests/test_concurrent_download.py`：快照隔离、下载中读/写不被阻塞、并发多份、
+  取消隔离、每份等长且等于起始视图、快照内存有界、辅助空间上限。
+- `tests/test_concurrent_download_process.py`：真实 uvicorn + 原始 socket，暂停接收的
+  下载不阻塞读写、大镜像背压、并发/取消下载、`SIGKILL` 半块改写后重启一致。

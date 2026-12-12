@@ -37,6 +37,27 @@ otherwise at slot ``b``.  :meth:`_live_slot` switches exactly at the committed
 frontier, so a rewrite during migration lands where future steps will either
 leave it untouched (moved) or copy it forward (unmoved).
 
+Concurrent downloads
+--------------------
+A download must not pin the image: the trial bench keeps rewriting blocks while
+the engineer's browser is still receiving the disk image, and the browser may
+pause for seconds.  A download therefore takes the per-image lock only for one
+bounded chunk at a time, never across a ``yield``/``await``.
+
+Each download also needs a snapshot of the image as it was when the download
+*started*.  Since blocks are rewritten in place, :meth:`open_download` registers
+a :class:`Download` handle and every rewrite, just before overwriting a slot,
+deposits that slot's pre-image into the handle's ``saved`` map (only if the
+handle has not streamed that slot yet — the read position is monotonic, so no
+per-block bookkeeping is needed).  A download reads ``saved`` first and the
+image otherwise, giving each concurrent download its own start-time view without
+copying the image.  ``saved`` holds at most one block per distinct block
+rewritten since that download began: with a fixed number of concurrent
+downloads and a fixed number of rewritten blocks, memory does not grow with the
+image size.  Cancelling a download just drops its handle; other handles and all
+reads/writes are unaffected.  Downloads require a completed (and zeroed)
+migration, so the exported slot for output block ``i`` is exactly slot ``i``.
+
 Rewrites are journaled
 ----------------------
 1. stage the slot pre-image in ``aux/wip`` and fsync;
@@ -95,6 +116,26 @@ class Plan:
         return p
 
 
+class Download:
+    """One in-flight download's start-time view of a completed image.
+
+    ``saved[slot]`` is the value that slot had when this download began and
+    which it must therefore keep exporting even after a rewrite replaced it.
+    ``pos`` is the next output block not yet streamed; slots below ``pos`` can
+    never be observed again by this download, so they are not saved.
+    """
+
+    __slots__ = ("image_id", "blocks", "N", "pos", "saved", "active")
+
+    def __init__(self, image_id: str, plan: Plan):
+        self.image_id = image_id
+        self.blocks = plan.blocks
+        self.N = plan.N
+        self.pos = 0
+        self.saved: dict[int, bytes] = {}
+        self.active = True
+
+
 class Migrator:
     """All per-image operations; one process-wide lock per image id."""
 
@@ -104,6 +145,7 @@ class Migrator:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._workers: dict[str, threading.Thread] = {}
+        self._downloads: dict[str, list[Download]] = {}
         self._stopping = threading.Event()
 
     # -- paths -----------------------------------------------------------
@@ -236,6 +278,10 @@ class Migrator:
             path = self.image_dir(image_id)
             if not os.path.isdir(path):
                 raise EngineError("unknown image", code="not_found", status=404)
+            with self._guard:
+                for d in self._downloads.pop(image_id, []):
+                    d.active = False
+                    d.saved.clear()
             shutil.rmtree(path)
 
     # -- recovery ----------------------------------------------------------
@@ -286,6 +332,15 @@ class Migrator:
 
     def shutdown(self) -> None:
         self._stopping.set()
+        with self._guard:
+            image_ids = list(self._downloads)
+        for image_id in image_ids:
+            with self.lock(image_id):
+                with self._guard:
+                    group = self._downloads.pop(image_id, [])
+                for d in group:
+                    d.active = False
+                    d.saved.clear()
         for image_id in list(self._workers):
             self.wait_idle(image_id, timeout=10)
 
@@ -312,9 +367,14 @@ class Migrator:
             "migrating": bool(worker and worker.is_alive()),
             "pending_edit": None if journal is None else {
                 "block": journal.block, "slot": journal.slot, "gen": journal.gen},
+            "downloads": self.active_downloads(image_id),
             "aux_bytes": self.aux_bytes(image_id),
             "aux_limit": AUX_LIMIT,
         }
+
+    def active_downloads(self, image_id: str) -> int:
+        with self._guard:
+            return len(self._downloads.get(image_id, ()))
 
     def aux_bytes(self, image_id: str) -> int:
         """Peak-meaningful total length of auxiliary files for this image."""
@@ -384,6 +444,20 @@ class Migrator:
                     self._zero_front(image_id, plan, prog2)
             return self.status(image_id)
 
+    def _save_for_downloads(self, image_id: str, slot: int, old: bytes) -> None:
+        """Preserve *old* for each download that has not exported *slot* yet.
+
+        Called with the per-image lock held, so a download's ``pos`` cannot
+        advance during the copy and no download can miss the pre-image.
+        """
+        with self._guard:
+            group = self._downloads.get(image_id)
+            if not group:
+                return
+            for d in group:
+                if d.active and d.pos <= slot < d.blocks and slot not in d.saved:
+                    d.saved[slot] = old
+
     def _zero_front(self, image_id: str, plan: Plan, prog: records.Progress) -> None:
         if prog.next < plan.data_blocks or prog.zeroed:
             return
@@ -391,6 +465,8 @@ class Migrator:
         try:
             zeros = b"\0" * BLOCK
             for b in range(plan.N):
+                # Front slots are exported as zeros regardless, so no download
+                # snapshot is needed here, but keep the hook symmetric.
                 records._pwrite_all(fd, zeros, b * BLOCK)
             os.fsync(fd)
         finally:
@@ -503,6 +579,10 @@ class Migrator:
                      hard_stop: bool = False) -> None:
         path = self.image_path(image_id)
         old = _read_block(path, slot)
+        # Hand the pre-image to every download that could still export this
+        # slot before it is overwritten, so those downloads keep their
+        # start-time view.  This is O(active downloads), never O(image size).
+        self._save_for_downloads(image_id, slot, old)
         records.write_wip(self.wip_path(image_id), old)
         records.write_journal(self.journal_path(image_id), prog.seq + 1, b, slot,
                               records.crc32(old))
@@ -533,8 +613,15 @@ class Migrator:
         records.unlink_durable(self.wip_path(image_id))
 
     # -- download ----------------------------------------------------------
-    def stream(self, image_id: str):
-        """Yield ``zeros(N) || slots[N..B-1]``: the migrated image."""
+    def open_download(self, image_id: str) -> Download:
+        """Register a start-time snapshot of a completed image.
+
+        The caller must :meth:`close_download` when finished or cancelled.
+        Only a completed migration can be exported, so output block ``i`` is
+        exactly slot ``i`` (front ``N`` slots are zeros): the address never
+        shifts, which is what makes per-download snapshotting a plain
+        "remember the pre-image before each rewrite" operation.
+        """
         with self.lock(image_id):
             plan = self.plan(image_id)
             self.recover(image_id)
@@ -544,19 +631,84 @@ class Migrator:
                                   code="not_ready", status=409)
             if not prog.zeroed:
                 self._zero_front(image_id, plan, prog)
-            fd = os.open(self.image_path(image_id), os.O_RDONLY)
+            d = Download(image_id, plan)
+            with self._guard:
+                self._downloads.setdefault(image_id, []).append(d)
+            return d
+
+    def close_download(self, download: Download) -> None:
+        """Unregister a download; safe to call more than once and on cancel.
+
+        Takes the per-image lock (same order as every other path: image lock,
+        then ``_guard``) so it can never clear ``saved`` while a concurrent
+        :meth:`download_chunk` is reading it.
+        """
+        with self.lock(download.image_id):
+            with self._guard:
+                group = self._downloads.get(download.image_id)
+                if group is not None:
+                    try:
+                        group.remove(download)
+                    except ValueError:
+                        pass
+                    if not group:
+                        self._downloads.pop(download.image_id, None)
+            download.active = False
+            download.saved.clear()
+
+    def download_chunk(self, download: Download, count: int) -> list[bytes]:
+        """Return the next ``count`` output blocks for *download*.
+
+        Each call holds the per-image lock only for the duration of the reads
+        and never across a network write, so a slow or paused client cannot
+        block reads/rewrites.  ``saved`` is consulted before the image so a
+        slot rewritten after this download started still exports its old
+        value here, while newer downloads see the new value.
+        """
+        out: list[bytes] = []
+        with self.lock(download.image_id):
+            if not download.active:
+                raise EngineError("download cancelled", code="cancelled", status=499)
+            if download.pos >= download.blocks:
+                return out
+            n = min(count, download.blocks - download.pos)
+            fd = os.open(self.image_path(download.image_id), os.O_RDONLY)
             try:
                 zeros = b"\0" * BLOCK
-                for _ in range(plan.N):
-                    yield zeros
-                for b in range(plan.data_blocks):
-                    data = os.pread(fd, BLOCK, (b + plan.N) * BLOCK)
+                for i in range(download.pos, download.pos + n):
+                    if i < download.N:
+                        out.append(zeros)
+                        continue
+                    saved = download.saved.pop(i, None)
+                    if saved is not None:
+                        out.append(saved)
+                        continue
+                    data = os.pread(fd, BLOCK, i * BLOCK)
                     if len(data) != BLOCK:
                         raise EngineError("short read during export",
                                           code="corrupt", status=500)
-                    yield data
+                    out.append(data)
+                download.pos += n
             finally:
                 os.close(fd)
+        return out
+
+    def stream(self, image_id: str, chunk_blocks: int = 16):
+        """Yield the migrated image, holding the lock only per chunk.
+
+        Kept as a convenience for callers that consume the whole export; the
+        HTTP layer uses :meth:`open_download`/:meth:`download_chunk` so it can
+        run the reads in a worker thread and never block the event loop.
+        """
+        download = self.open_download(image_id)
+        try:
+            while True:
+                out = self.download_chunk(download, chunk_blocks)
+                if not out:
+                    break
+                yield from out
+        finally:
+            self.close_download(download)
 
     def export_to_file(self, image_id: str, dest: str) -> dict:
         size = 0
